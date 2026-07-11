@@ -21,7 +21,7 @@
 #define PIN_PUMP_CO2_OUT   D1   // D3 Pumpe Ausgang CO2
 
 //  Konstanten
-#define EEPROM_SIZE       151
+#define EEPROM_SIZE       154
 #define EEPROM_SSID_ADDR    0
 #define EEPROM_PASS_ADDR   64
 #define EEPROM_DELAY_ADDR 128   // 4 x uint16_t = 8 bytes (one delay per pump)
@@ -30,6 +30,8 @@
 #define EEPROM_A0_ADDR    138   // 1 byte: A0 logic enabled (0=off, 1=on)
 #define EEPROM_DURSLOTS_ADDR 139 // 5 x uint16_t = 10 bytes: configurable button durations
 #define EEPROM_A0DUR_ADDR    149 // 1 x uint16_t = 2 bytes: A0 trigger duration
+#define EEPROM_POSTFLUSH_ADDR      151 // 1 x uint16_t = 2 bytes: post-flush offset in seconds
+#define EEPROM_POSTFLUSH_MODE_ADDR 153 // 1 byte: post-flush mode (0=AC/DC later, 1=AC/DC earlier)
 #define AP_SSID          "GroheBlueHome"
 #define AP_PASS          "grohe1234"
 #define DNS_PORT          53
@@ -46,7 +48,6 @@
 #define WS_WATCHDOG_INTERVAL  600000UL   // 10 min ohne Request -> Neustart
 #define HEAP_MIN               4096       // < 4 KB freier Heap -> Neustart
 #define CO2_PRE_CHARGE_MS      500UL     // CO2 Vorstart vor DC/AC
-#define POST_FLUSH_MS         2000UL     // DC/AC Nachlauf nach Zyklusende
 #define PERIODIC_RESTART_MS 3600000UL   // stündlicher Neustart gegen Heap-Fragmentierung
 
 //  A0-Spannungsüberwachung
@@ -92,6 +93,10 @@ static bool          a0LogicEnabled  = true;
 
 static uint16_t durSlots[5]  = {5, 10, 20, 30, 60}; // configurable button durations
 static uint16_t a0Duration   = 5;                    // duration used by A0 auto-trigger
+
+// Post-flush offset between the two pump groups (DC/AC vs. WATER_OUT/CO2_OUT) at cycle end
+static uint16_t postFlushSec  = 2; // configurable offset in seconds (was hard-coded 2 s)
+static uint8_t  postFlushMode = 0; // 0 = DC/AC stop later (default), 1 = DC/AC stop earlier
 
 bool          pumpRunning    = false;
 unsigned long pumpStartMs    = 0;
@@ -166,6 +171,17 @@ void saveDurSlots() {
   eepromWriteU16(EEPROM_A0DUR_ADDR, a0Duration);
   EEPROM.commit();
 }
+void loadPostFlush() {
+  uint16_t v = eepromReadU16(EEPROM_POSTFLUSH_ADDR);
+  postFlushSec = (v == 0xFFFF) ? 2 : v;
+  uint8_t m = EEPROM.read(EEPROM_POSTFLUSH_MODE_ADDR);
+  postFlushMode = (m == 1) ? 1 : 0;
+}
+void savePostFlush() {
+  eepromWriteU16(EEPROM_POSTFLUSH_ADDR, postFlushSec);
+  EEPROM.write(EEPROM_POSTFLUSH_MODE_ADDR, postFlushMode);
+  EEPROM.commit();
+}
 
 //  Sensoren
 void readSensors() {
@@ -229,11 +245,20 @@ void stopAllPumps() {
 }
 void stopAllPumpsWithFlush() {
   seqActive = false;
-  digitalWrite(PIN_PUMP_CO2_OUT,   LOW);
-  digitalWrite(PIN_PUMP_WATER_OUT, LOW);
-  pumpRunning     = false;
-  postFlushActive = true;
-  postFlushUntilMs = millis() + POST_FLUSH_MS;
+  pumpRunning = false;
+  if (postFlushMode == 1) {
+    // DC/AC pumps stop earlier: switch them off now, keep the output valves
+    // running for postFlushSec longer.
+    digitalWrite(PIN_PUMP_DC, LOW);
+    digitalWrite(PIN_PUMP_AC, LOW);
+  } else {
+    // DC/AC pumps stop later (default): switch the output valves off now,
+    // keep DC/AC running for postFlushSec longer.
+    digitalWrite(PIN_PUMP_CO2_OUT,   LOW);
+    digitalWrite(PIN_PUMP_WATER_OUT, LOW);
+  }
+  postFlushActive  = true;
+  postFlushUntilMs = millis() + (unsigned long)postFlushSec * 1000UL;
 }
 void handlePumpTimer() {
   if (pumpRunning && millis() - pumpStartMs >= pumpDurationMs)
@@ -242,8 +267,13 @@ void handlePumpTimer() {
 void handlePostFlush() {
   if (!postFlushActive) return;
   if (millis() >= postFlushUntilMs) {
-    digitalWrite(PIN_PUMP_DC, LOW);
-    digitalWrite(PIN_PUMP_AC, LOW);
+    if (postFlushMode == 1) {
+      digitalWrite(PIN_PUMP_CO2_OUT,   LOW);
+      digitalWrite(PIN_PUMP_WATER_OUT, LOW);
+    } else {
+      digitalWrite(PIN_PUMP_DC, LOW);
+      digitalWrite(PIN_PUMP_AC, LOW);
+    }
     postFlushActive = false;
   }
 }
@@ -322,7 +352,7 @@ static const char CSS[] PROGMEM =
       "border-radius:8px;padding:11px 13px;cursor:pointer;"
       "display:flex;align-items:center;gap:9px;transition:.2s;}"
   ".cc:hover{border-color:var(--a2);}"
-  ".cc input[type=checkbox]{accent-color:var(--ac);width:15px;height:15px;flex-shrink:0;}"
+  ".cc input[type=checkbox],.cc input[type=radio]{accent-color:var(--ac);width:15px;height:15px;flex-shrink:0;}"
   ".cc label{cursor:pointer;font-size:.86rem;font-weight:600;}"
   ".cc input:checked+label{color:var(--ac);}"
   ".cc:has(input:checked){border-color:var(--ac);background:rgba(0,180,216,.07);}"
@@ -699,6 +729,25 @@ static void handleConfig(AsyncWebServerRequest *request) {
                "<button type='submit' class='bsave'>Speichern</button>"
              "</form></div>"
              "<div class='card'>"
+               "<div class='ct'>Nachlauf (Sekunden)</div>"
+               "<p style='font-size:.78rem;color:var(--mu);margin-bottom:13px;'>"
+                 "Zeitversatz zwischen den Pumpen Wasser/Filter (DC/AC) und den "
+                 "Ausg&auml;ngen Wasser/CO&sup2; am Zyklusende.</p>"
+               "<form action='/savepostflush' method='POST'>"
+                 "<div class='fg'><label>Nachlaufzeit (s)</label>"));
+  r->printf("<input type='number' name='pfs' min='0' max='60' value='%u'></div>", postFlushSec);
+  r->print(F(   "<div class='fg'><label>Modus</label>"
+                 "<div class='cg'>"
+                   "<div class='cc'><input type='radio' name='pfm' id='pfm0' value='0'"));
+  r->print(postFlushMode == 0 ? F(" checked") : F(""));
+  r->print(F(   "><label for='pfm0'>DC/AC stoppen sp&auml;ter</label></div>"
+                   "<div class='cc'><input type='radio' name='pfm' id='pfm1' value='1'"));
+  r->print(postFlushMode == 1 ? F(" checked") : F(""));
+  r->print(F(   "><label for='pfm1'>DC/AC stoppen fr&uuml;her</label></div>"
+                 "</div></div>"
+               "<button type='submit' class='bsave'>Speichern</button>"
+             "</form></div>"
+             "<div class='card'>"
                "<div class='ct'>System</div>"
                "<p style='font-size:.78rem;color:var(--mu);margin-bottom:13px;'>"
                  "Ger&auml;t sofort neu starten. Laufende Pumpzyklen werden gestoppt.</p>"
@@ -770,6 +819,22 @@ static void handleSaveDurSlots(AsyncWebServerRequest *request) {
     a0Duration = (uint16_t)v;
   }
   saveDurSlots();
+  request->redirect("/config");
+}
+
+//  POST /savepostflush  -- persist post-flush offset/mode to EEPROM
+static void handleSavePostFlush(AsyncWebServerRequest *request) {
+  if (request->hasParam("pfs", true)) {
+    int v = request->getParam("pfs", true)->value().toInt();
+    if (v < 0)  v = 0;
+    if (v > 60) v = 60;
+    postFlushSec = (uint16_t)v;
+  }
+  if (request->hasParam("pfm", true)) {
+    int v = request->getParam("pfm", true)->value().toInt();
+    postFlushMode = (v == 1) ? 1 : 0;
+  }
+  savePostFlush();
   request->redirect("/config");
 }
 
@@ -953,6 +1018,7 @@ void setup() {
   loadSelection();
   loadA0Logic();
   loadDurSlots();
+  loadPostFlush();
 
   if (connectWifi(savedSSID, savedPass)) {
     apMode = false;
@@ -979,6 +1045,7 @@ void setup() {
   server.on("/saveconfig",  HTTP_POST, handleSaveConfig);
   server.on("/savea0logic",   HTTP_POST, handleSaveA0Logic);
   server.on("/savedurslots",  HTTP_POST, handleSaveDurSlots);
+  server.on("/savepostflush", HTTP_POST, handleSavePostFlush);
   server.on("/reboot",        HTTP_POST, handleReboot);
   server.on("/api/status",  HTTP_GET,  handleApiStatus);
   server.on("/api/run",     HTTP_GET,  handleApiRun);

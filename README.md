@@ -116,6 +116,7 @@ All settings survive reboots (stored in EEPROM):
 | WLAN SSID / Password | Station mode credentials |
 | Pump startup delays | Per-pump stagger delay (0–5000 ms) |
 | Duration presets | Five configurable quick-duration buttons |
+| Post-flush offset | Seconds between the DC/AC pumps and the WATER_OUT/CO2_OUT valves switching off at cycle end (0–60 s), plus a mode: DC/AC stop *later* (default) or *earlier* than the valves |
 | A0 logic | Enable / disable hall sensor trigger |
 | Reboot | One-tap reboot from the UI |
 
@@ -140,6 +141,7 @@ Automate or integrate the dispenser with any home automation system:
 | `/savewifi` | POST | Update WLAN credentials |
 | `/saveconfig` | POST | Save pump delay settings |
 | `/savedurslots` | POST | Update duration preset values |
+| `/savepostflush` | POST | Update post-flush offset (seconds) and mode |
 | `/reboot` | POST | Reboot device |
 
 **Status response example:**
